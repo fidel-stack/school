@@ -3,7 +3,9 @@
 
 import argparse
 import json
+import os
 import sys
+import tempfile
 from pathlib import Path
 
 DATA_FILE = Path(__file__).with_name("tasks.json")
@@ -26,7 +28,23 @@ def load_tasks():
 
 
 def save_tasks(tasks):
-    DATA_FILE.write_text(json.dumps(tasks, indent=2) + "\n", encoding="utf-8")
+    """Write the task list in one step, so a reader never sees half a file.
+
+    The JSON goes to a temporary file next to tasks.json first, which then
+    replaces tasks.json. If writing fails, the old file is left as it was.
+    """
+    text = json.dumps(tasks, indent=2) + "\n"
+    fd, tmp = tempfile.mkstemp(prefix=".tasks-", suffix=".tmp", dir=DATA_FILE.parent)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            f.write(text)
+        os.replace(tmp, DATA_FILE)
+    except BaseException:
+        try:
+            os.remove(tmp)
+        except OSError:
+            pass
+        raise
 
 
 def parse_id(raw):

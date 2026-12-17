@@ -5,11 +5,21 @@ import argparse
 import datetime
 import json
 import re
+import threading
 import webbrowser
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import urlsplit
 
 from todo import DATA_FILE, fail, load_tasks, save_tasks
+
+# Only one request at a time may read, change and save tasks.json, so two
+# quick saves can't overwrite each other.
+TASKS_LOCK = threading.Lock()
+
+# Host names a browser uses for this machine. When the server listens on
+# 127.0.0.1 (the default), requests naming any other host are refused, so a
+# web page can't reach the app by pointing its own domain at 127.0.0.1.
+LOCAL_HOSTS = {"localhost", "127.0.0.1", "::1"}
 
 PAGE = """<!DOCTYPE html>
 <html lang="en">
@@ -796,6 +806,12 @@ PAGE = """<!DOCTYPE html>
   let filter = "";
 
   function api(path, opts) {
+    opts = opts || {};
+    if (opts.method === "POST") {
+      // The server only accepts JSON posts, which other sites can't send.
+      opts.headers = Object.assign({ "Content-Type": "application/json" }, opts.headers);
+      if (opts.body === undefined) opts.body = "{}";
+    }
     return fetch(path, opts).then(async (res) => {
       const data = await res.json().catch(() => ({}));
       if (!res.ok) throw new Error(data.error || res.statusText);
@@ -1516,6 +1532,46 @@ class TodoHandler(BaseHTTPRequestHandler):
     def _error(self, status, message):
         self._json(status, {"error": message})
 
+    def _host_name(self, value):
+        """Return the host part of a Host header, without the port."""
+        value = (value or "").strip().lower()
+        if value.startswith("["):
+            return value[1:value.find("]")] if "]" in value else value
+        return value.rsplit(":", 1)[0] if value.count(":") == 1 else value
+
+    def _host_allowed(self):
+        """Refuse unknown Host names when the server only listens locally."""
+        bound = self.server.server_address[0]
+        if bound not in ("127.0.0.1", "::1", "localhost"):
+            return True
+        if self._host_name(self.headers.get("Host")) in LOCAL_HOSTS:
+            return True
+        self._error(403, "Unknown host.")
+        return False
+
+    def _same_site(self):
+        """Refuse posts that another website could have sent.
+
+        A page on another site can make the browser post here, but only as a
+        form or plain text unless this server agrees first. Requiring a JSON
+        body, and checking where the request came from, blocks those posts.
+        """
+        if self.headers.get("Sec-Fetch-Site", "").lower() == "cross-site":
+            self._error(403, "Requests from other sites are not allowed.")
+            return False
+        origin = self.headers.get("Origin")
+        if origin is not None:
+            parts = urlsplit(origin)
+            host = (self.headers.get("Host") or "").lower()
+            if parts.scheme != "http" or parts.netloc.lower() != host:
+                self._error(403, "Requests from other sites are not allowed.")
+                return False
+        content_type = self.headers.get("Content-Type", "")
+        if content_type.split(";")[0].strip().lower() != "application/json":
+            self._error(415, "Send the request body as application/json.")
+            return False
+        return True
+
     def _page(self):
         """Render the page with the current tasks embedded for instant paint."""
         try:
@@ -1555,6 +1611,8 @@ class TodoHandler(BaseHTTPRequestHandler):
         return True
 
     def do_GET(self):
+        if not self._host_allowed():
+            return
         path = urlsplit(self.path).path
         if path in ("/", "/index.html"):
             self._html(200, self._page())
@@ -1566,11 +1624,18 @@ class TodoHandler(BaseHTTPRequestHandler):
             self._error(404, f"Not found: {path}")
 
     def do_POST(self):
+        if not self._host_allowed() or not self._same_site():
+            return
         path = urlsplit(self.path).path
         body = self._read_body()
         if body is None:
             self._error(400, "Expected a JSON object body.")
             return
+        with TASKS_LOCK:
+            self._change_tasks(path, body)
+
+    def _change_tasks(self, path, body):
+        """Apply one add, toggle or delete. Runs while TASKS_LOCK is held."""
         tasks = self._tasks()
         if tasks is None:
             return

@@ -105,6 +105,13 @@ Endpoints, if you want to script against them:
 Errors come back as `{"error": "..."}` with a 4xx/5xx status — the same messages
 the CLI prints.
 
+Every `POST` must send `Content-Type: application/json` (an empty `{}` body is fine
+for toggle and delete). Posts from other websites are refused, and when the server
+listens on `127.0.0.1` it only answers requests addressed to `localhost`,
+`127.0.0.1` or `[::1]`. This stops a page you visit while `web.py` runs from adding
+or deleting your tasks. Changes are saved one at a time, and `tasks.json` is
+replaced in a single step, so quick saves no longer overwrite each other.
+
 ## Behavior notes
 
 - **Missing `tasks.json`** — treated as an empty list; no error.
